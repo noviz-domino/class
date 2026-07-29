@@ -34,6 +34,25 @@
   #bossName { text-align:center; font-size:13px; color:#ffdede; letter-spacing:2px; margin-bottom:4px; text-shadow:0 0 8px #ff5a5a; }
   #bossHpWrap { height:10px; border:1px solid #ff8a8a; background:rgba(255,90,90,0.08); }
   #bossHpFill { height:100%; width:100%; background:linear-gradient(90deg,#ff5a5a,#ffb3b3); }
+  #bossWarning {
+    position:absolute; top:30%; left:0; right:0; text-align:center; pointer-events:none;
+    animation: bossWarnFlash 0.4s steps(2) infinite, bossWarnIn 0.3s ease-out;
+  }
+  #bossWarning.hidden { display:none; }
+  #bossWarningTitle {
+    font-size:34px; font-weight:bold; letter-spacing:10px; color:#ff3b3b;
+    text-shadow: 0 0 18px #ff3b3b, 0 0 40px rgba(255,59,59,0.8);
+  }
+  #bossWarningName {
+    font-size:22px; letter-spacing:4px; color:#ffffff; margin-top:10px;
+    text-shadow: 0 0 12px #ffffff;
+  }
+  @keyframes bossWarnFlash { 0%,100% { opacity:1; } 50% { opacity:0.35; } }
+  @keyframes bossWarnIn { from { transform:scale(1.6); opacity:0; } to { transform:scale(1); opacity:1; } }
+  #screenFlash { position:absolute; inset:0; background:#ffffff; pointer-events:none; opacity:0; }
+  #screenFlash.hidden { display:none; }
+  #screenFlash.firing { animation: screenFlashFade 0.5s ease-out; }
+  @keyframes screenFlashFade { 0% { opacity:0.85; } 100% { opacity:0; } }
   .slot { width:34px; height:34px; border:1px solid #3fd0ff; background:rgba(10,20,36,0.7); position:relative; font-size:9px; color:#9fdcff; display:flex; align-items:center; justify-content:center; text-align:center; line-height:1.1; }
   .slot.passiveSlot { border-color:#ff9a4d; color:#ffd4a8; }
   .slot .lv { position:absolute; bottom:1px; right:2px; font-size:8px; color:#fff; }
@@ -97,6 +116,11 @@
       <div id="bossHpWrap"><div id="bossHpFill"></div></div>
     </div>
   </div>
+  <div id="bossWarning" class="hidden">
+    <div id="bossWarningTitle">⚠ WARNING ⚠</div>
+    <div id="bossWarningName"></div>
+  </div>
+  <div id="screenFlash" class="hidden"></div>
 
   <div id="startOverlay" class="overlay">
     <div class="panel">
@@ -630,6 +654,95 @@ let deflectorPanel = null; // {x,y,angle,radius,damage,hitCooldownMap}
 
 // --- Input ---
 /* ---------------- 절차적 오디오 (§13-3) ---------------- */
+/* ---------------- 절차적 배경음악 (WebAudio 시퀀서, 외부 오디오 파일 없음) ---------------- */
+const MusicSystem = {
+  playing: false,
+  intense: false,
+  nextNoteTime: 0,
+  schedulerId: null,
+  step: 0,
+  bpm: 132,
+  // i - VI - III - VII 진행 (마이너, 코스믹/긴장감 있는 아르페지오에 자주 쓰이는 진행)
+  progression: [
+    [110.00, 130.81, 164.81], // Am
+    [87.31, 110.00, 130.81],  // F
+    [130.81, 164.81, 196.00], // C
+    [98.00, 123.47, 146.83],  // G
+  ],
+  start(){
+    if (this.playing) return;
+    const ctx = AudioSystem.ensureCtx();
+    if (!ctx) return;
+    this.playing = true;
+    this.step = 0;
+    this.nextNoteTime = ctx.currentTime + 0.12;
+    this.schedulerId = setInterval(()=>this.scheduler(), 25);
+  },
+  stop(){
+    this.playing = false;
+    this.intense = false;
+    if (this.schedulerId) clearInterval(this.schedulerId);
+    this.schedulerId = null;
+  },
+  setIntensity(v){ this.intense = v; },
+  scheduler(){
+    const ctx = AudioSystem.ctx;
+    if (!ctx || !this.playing) return;
+    const secPer16th = (60 / this.bpm) / 4;
+    while (this.nextNoteTime < ctx.currentTime + 0.12){
+      this.playStep(this.step, this.nextNoteTime);
+      this.nextNoteTime += secPer16th;
+      this.step++;
+    }
+  },
+  playStep(step, time){
+    const barLen = 16;
+    const chord = this.progression[Math.floor(step / barLen) % this.progression.length];
+    const pos = step % barLen;
+    // 서브베이스: 마디 앞/뒤 절반마다
+    if (pos % 8 === 0){
+      this.tone(chord[0] / 2, time, 0.85, 'sawtooth', this.intense ? 0.075 : 0.05);
+    }
+    // 아르페지오: 평소엔 8분음표, 보스전엔 16분음표로 배로 몰아쳐서 긴장감 상승
+    const arpEvery = this.intense ? 1 : 2;
+    if (pos % arpEvery === 0){
+      const idx = Math.floor(pos / arpEvery) % chord.length;
+      const octave = this.intense && (pos % (arpEvery*chord.length*2) >= arpEvery*chord.length) ? 2 : 1;
+      this.tone(chord[idx] * octave, time, 0.16, 'triangle', this.intense ? 0.055 : 0.032);
+    }
+    // 보스전 타악(노이즈 히트)으로 박동감 추가
+    if (this.intense && pos % 4 === 0){
+      this.noiseHit(time);
+    }
+  },
+  tone(freq, time, dur, wave, gain){
+    const ctx = AudioSystem.ctx;
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = wave;
+    o.frequency.setValueAtTime(freq, time);
+    g.gain.setValueAtTime(0.0001, time);
+    g.gain.exponentialRampToValueAtTime(Math.max(gain, 0.001), time + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, time + dur);
+    o.connect(g); g.connect(ctx.destination);
+    o.start(time); o.stop(time + dur + 0.05);
+  },
+  noiseHit(time){
+    const ctx = AudioSystem.ctx;
+    const size = Math.floor(ctx.sampleRate * 0.08);
+    const buffer = ctx.createBuffer(1, size, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i=0;i<size;i++) data[i] = (Math.random()*2-1) * (1 - i/size);
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.13, time);
+    g.gain.exponentialRampToValueAtTime(0.001, time + 0.08);
+    src.connect(g); g.connect(ctx.destination);
+    src.start(time);
+  },
+};
+
 const AudioSystem = {
   ctx: null,
   lastPlayed: Object.create(null),
@@ -813,6 +926,11 @@ const Spawner = {
   },
   eliteTimer: 20,
   update(dt){
+    BossManager.update(dt);
+    if (BossManager.activeBoss && BossManager.activeBoss.active){
+      // 보스전 중에는 다른 잡몹/원거리/엘리트 스폰을 완전히 멈춰 1:1 보스전을 유지
+      return;
+    }
     const t = Game.time / 60;
     const abyssSpawnMult = Game.abyssMode ? Math.pow(CONFIG.ABYSS.SPAWN_MULT, Game.abyssTier) : 1;
     const rate = CONFIG.DIFFICULTY.spawnRate(t) * abyssSpawnMult;
@@ -839,19 +957,18 @@ const Spawner = {
         this.spawnEnemy(Util.pick(['OBELISK','CARRIER','MIRROR_WARDEN']));
       }
     }
-    BossManager.update(dt);
   }
 };
 
 // --- Enemy Bullet 발사 헬퍼 ---
-function fireEnemyBullet(x, y, angle, speedBase, damage, priority){
+function fireEnemyBullet(x, y, angle, speedBase, damage, priority, radius){
   const b = enemyBulletPool.alloc();
   if (!b) return null;
   const t = Game.time / 60;
   const speed = speedBase * CONFIG.DIFFICULTY.bulletSpeedMult(t);
   b.x = x; b.y = y;
   b.vx = Math.cos(angle) * speed; b.vy = Math.sin(angle) * speed;
-  b.radius = 5; b.damage = damage; b.life = 6; b.priority = priority || 1;
+  b.radius = radius || 5; b.damage = damage; b.life = 6; b.priority = priority || 1;
   b._grazed = false;
   return b;
 }
@@ -1064,7 +1181,7 @@ Object.assign(AI.behaviors, {
       e.fireCooldown -= dt;
       if (e.fireCooldown <= 0){
         e.fireCooldown = 0.12; e.spiralAngle += 0.35;
-        fireEnemyBullet(e.x,e.y,e.spiralAngle,95,1,2);
+        fireEnemyBullet(e.x,e.y,e.spiralAngle,115,1,2,8);
       }
       if (e.stateTimer <= 0){ e.state='burst'; e.stateTimer=2.4; e.fireCooldown=0; e.burstCount=0; }
     } else if (e.state === 'burst'){
@@ -1072,14 +1189,14 @@ Object.assign(AI.behaviors, {
       if (e.fireCooldown <= 0 && e.burstCount < 5){
         e.fireCooldown = 0.4; e.burstCount++;
         const ang = Util.angleTo(e.x,e.y,player.x,player.y);
-        fireEnemyBullet(e.x,e.y,ang,230,1,2);
+        fireEnemyBullet(e.x,e.y,ang,270,1,2,11);
       }
       if (e.stateTimer <= 0){ e.state='sweep'; e.stateTimer=3.0; e.sweepBase=Util.angleTo(e.x,e.y,player.x,player.y); e.fireCooldown=0; }
     } else if (e.state === 'sweep'){
       e.fireCooldown -= dt;
       const prog = 1 - Math.max(0,e.stateTimer)/3.0;
       const ang = e.sweepBase - Math.PI/2 + prog*Math.PI;
-      if (e.fireCooldown <= 0){ e.fireCooldown = 0.06; fireEnemyBullet(e.x,e.y,ang,150,1,2); }
+      if (e.fireCooldown <= 0){ e.fireCooldown = 0.06; fireEnemyBullet(e.x,e.y,ang,190,1,2,9); }
       if (e.stateTimer <= 0){ e.state='spiral'; e.stateTimer=4.0; }
     }
   },
@@ -1098,7 +1215,7 @@ Object.assign(AI.behaviors, {
           const off = (i-4) * 34;
           const fx = e.x + Math.cos(perp)*off, fy = e.y + Math.sin(perp)*off;
           const ang = Util.angleTo(e.x,e.y,player.x,player.y);
-          fireEnemyBullet(fx, fy, ang, 80, 1, 2);
+          fireEnemyBullet(fx, fy, ang, 105, 1, 2, 9);
         }
       }
       if (e.stateTimer <= 0){ e.state='ring'; e.stateTimer=4.0; e.fireCooldown=0; }
@@ -1111,7 +1228,7 @@ Object.assign(AI.behaviors, {
           const ang = (Math.PI*2/count)*i;
           const rx = e.x + Math.cos(ang)*260, ry = e.y + Math.sin(ang)*260;
           const inward = ang + Math.PI;
-          fireEnemyBullet(rx, ry, inward, 60, 1, 2);
+          fireEnemyBullet(rx, ry, inward, 80, 1, 2, 10);
         }
       }
       if (e.stateTimer <= 0){ e.state='gate'; e.stateTimer=4.0; e.fireCooldown=0; }
@@ -1128,7 +1245,7 @@ Object.assign(AI.behaviors, {
       if (e.fireCooldown <= 0){
         e.fireCooldown = 0.5;
         const pAng = Util.angleTo(e.x,e.y,player.x,player.y);
-        fireEnemyBullet(e.x,e.y,pAng,85,1,2);
+        fireEnemyBullet(e.x,e.y,pAng,105,1,2,8);
       }
       if (e.stateTimer <= 0){ e.state='collapse'; e.stateTimer=4.0; e.fireCooldown=0; }
     } else if (e.state === 'collapse'){
@@ -1139,7 +1256,7 @@ Object.assign(AI.behaviors, {
         for (let i=0;i<count;i++){
           const ang = (Math.PI*2/count)*i;
           const rx = e.x + Math.cos(ang)*320, ry = e.y + Math.sin(ang)*320;
-          fireEnemyBullet(rx, ry, ang+Math.PI, 85, 1, 2);
+          fireEnemyBullet(rx, ry, ang+Math.PI, 105, 1, 2, 10);
         }
       }
       if (e.stateTimer <= 0){ e.state='safezone'; e.stateTimer=5.0; e.fireCooldown=0; e.gapAngle=0; }
@@ -1154,7 +1271,7 @@ Object.assign(AI.behaviors, {
           const ang = (Math.PI*2/count)*i;
           let diff = Math.abs(Util.normAngle(ang - e.gapAngle));
           if (diff < gapWidth) continue;
-          fireEnemyBullet(e.x, e.y, ang, 100, 1, 2);
+          fireEnemyBullet(e.x, e.y, ang, 125, 1, 2, 9);
         }
       }
       if (e.stateTimer <= 0){ e.state='drift'; e.stateTimer=5.0; e.fireCooldown=0; }
@@ -1181,6 +1298,10 @@ const BossManager = {
     }
   },
   spawnBoss(key, def){
+    // 보스전은 다른 적 없이 1:1로 — 기존 잡몹/원거리/엘리트 전부 정리하고 일반 스폰도 멈춤 (아래 Spawner.update 참조)
+    enemyPool.forEachActive((e)=>{ if (!e.isBoss) enemyPool.free(e); });
+    enemyBulletPool.forEachActive((b)=>{ if (b.priority < 2) enemyBulletPool.free(b); });
+
     const e = enemyPool.alloc();
     if (!e) return null;
     let x = Util.clamp(player.x + 420, 120, CONFIG.ARENA_W-120);
@@ -1189,14 +1310,16 @@ const BossManager = {
     e.radius = def.radius; e.hp = def.hp; e.maxHp = def.hp;
     e.type = key; e.contactDamage = def.contactDamage; e.xp = def.xp;
     e.behavior = this.behaviorKey[key]; e.def = def;
-    e.telegraph = 1.2;
+    e.telegraph = 1.6;
     e.state = 'idle'; e.stateTimer = 0; e.fireCooldown = 0; e.spiralAngle = 0;
     e.isBoss = true; e.bossKey = key; e.isSplitChild = false;
     e._orbitalHitCd = 0; e._novaHitCd = 0; e._deflectorHitCd = 0;
     e._uid = enemyUidCounter++;
     this.activeBoss = e;
     AudioSystem.play('boss');
-    Camera.shake(14, 0.5);
+    Camera.shake(20, 0.7);
+    UI.showBossWarning(def.name);
+    MusicSystem.setIntensity(true);
     return e;
   },
 };
@@ -1547,6 +1670,7 @@ function killEnemy(e){
   if (CONFIG.ELITE_TYPES.includes(e.type)) Game.stats.eliteKills = (Game.stats.eliteKills||0) + 1;
   if (e.isBoss){
     Game.stats.bossKills = (Game.stats.bossKills||0) + 1;
+    MusicSystem.setIntensity(false);
     if (e.bossKey === 'SINGULARITY_CORE'){
       enemyPool.free(e);
       Game.stats.kills++;
@@ -1894,6 +2018,7 @@ const Game = {
   finalizeRun(result){
     if (this.state !== STATE.PLAYING) return;
     AudioSystem.play(result === 'CLEAR' ? 'clear' : 'hurt');
+    MusicSystem.stop();
     // 생존 보너스 + 클리어 보너스 에센스 정산 (§9)
     this.addEssence(Math.floor(this.time/60) * CONFIG.ESSENCE.SURVIVAL_PER_MIN);
     if (result === 'CLEAR') this.addEssence(CONFIG.ESSENCE.CLEAR_BONUS);
@@ -1916,6 +2041,7 @@ const Game = {
 
   quitToStart(){
     // "게임 종료" — 현재 조종사 프로필(격납고 진행상황 포함)을 완전히 초기화하고 시작화면으로
+    MusicSystem.stop();
     Object.assign(Meta, SaveSystem.defaultData());
     SaveSystem.save(Meta);
     bulletPool.forEachActive(b => bulletPool.free(b));
@@ -1956,6 +2082,7 @@ const Game = {
       this.reset();
       this.state = STATE.PLAYING;
       UI.showHud();
+      MusicSystem.start();
     });
   },
 
@@ -2104,6 +2231,7 @@ const UI = {
   resultOverlay: null, hud: null, hullBox: null, timerEl: null, statsEl: null,
   levelUpOverlay: null, cardsRow: null, xpBarFill: null, levelLabel: null, slotsRow: null,
   bossBar: null, bossName: null, bossHpFill: null, odFill: null, odReadyLabel: null,
+  bossWarning: null, bossWarningName: null, bossWarningTimer: null,
   hangarOverlay: null, hangarTree: null, clearChoiceOverlay: null,
   resetConfirmArmed: false, resetConfirmTimer: null,
   quitConfirmArmed: false, quitConfirmTimer: null,
@@ -2124,6 +2252,8 @@ const UI = {
     this.bossBar = document.getElementById('bossBar');
     this.bossName = document.getElementById('bossName');
     this.bossHpFill = document.getElementById('bossHpFill');
+    this.bossWarning = document.getElementById('bossWarning');
+    this.bossWarningName = document.getElementById('bossWarningName');
     this.odFill = document.getElementById('odFill');
     this.odReadyLabel = document.getElementById('odReadyLabel');
     this.hangarOverlay = document.getElementById('hangarOverlay');
@@ -2347,6 +2477,27 @@ const UI = {
   showClearChoice(){
     this.hud.classList.add('hidden');
     this.clearChoiceOverlay.classList.remove('hidden');
+  },
+
+  flashScreen(){
+    const el = document.getElementById('screenFlash');
+    el.classList.remove('hidden', 'firing');
+    void el.offsetWidth;
+    el.classList.add('firing');
+    setTimeout(()=>el.classList.add('hidden'), 550);
+  },
+
+  showBossWarning(name){
+    this.flashScreen();
+    this.bossWarningName.textContent = name;
+    this.bossWarning.classList.remove('hidden');
+    // 재트리거 시 CSS 애니메이션이 다시 재생되도록 강제 리플로우
+    void this.bossWarning.offsetWidth;
+    this.bossWarning.style.animation = 'none';
+    void this.bossWarning.offsetWidth;
+    this.bossWarning.style.animation = '';
+    clearTimeout(this.bossWarningTimer);
+    this.bossWarningTimer = setTimeout(()=>{ this.bossWarning.classList.add('hidden'); }, 2800);
   },
   hideClearChoice(){
     this.clearChoiceOverlay.classList.add('hidden');
